@@ -284,7 +284,7 @@ def convert_predictions_to_prices(
             price_values = reference * (1.0 + values)
             conversions["abs_exp"] += 1
         elif model_col.startswith("model_exp1"):
-            reference = predictions_df["prev_close"].values
+            reference = predictions_df["window_prev_close"].values
             price_values = reference * (1.0 + values)
             conversions["exp1"] += 1
         elif model_col.startswith("model_logret"):
@@ -296,7 +296,15 @@ def convert_predictions_to_prices(
             price_values = reference * (1.0 + values)
             conversions["other"] += 1
 
-        price_series = pd.Series(price_values, index=predictions_df.index).round().astype("Int64")
+        price_array = np.asarray(price_values, dtype=np.float64)
+        rounded = np.round(price_array)
+        formatted = []
+        for val in rounded:
+            if np.isnan(val):
+                formatted.append(pd.NA)
+            else:
+                formatted.append(f"{int(val):,}")
+        price_series = pd.Series(formatted, index=predictions_df.index, dtype="string")
         price_columns[f"{model_col}_price"] = price_series
 
     if price_columns:

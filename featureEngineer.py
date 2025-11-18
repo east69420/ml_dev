@@ -51,7 +51,9 @@ from __future__ import annotations
 
 import pickle
 import time
+import warnings
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -70,7 +72,12 @@ DEFAULT_PREV_DAYTYPE_WINDOW = 90
 DEFAULT_EMPIRICAL_THRESHOLDS = (0.0001, 0.0005, 0.001)
 DEFAULT_EMPIRICAL_WINDOW = 90
 DEFAULT_EMPIRICAL_MIN_COUNT = 20
-
+HOURS_PER_YEAR = 24 * 365
+# Standard normal quantiles for 90%, 50%, and 10% (fixed z-scores)
+Z_SCORE_90 = 1.2815515655446004
+Z_SCORE_75 = 0.6744897501960817
+Z_SCORE_25 = -Z_SCORE_75
+Z_SCORE_10 = -Z_SCORE_90
 
 @dataclass
 class HeavyFeaturePayload:
@@ -219,11 +226,17 @@ class StatelessFeatureBlock:
         else:
             stateless["volCcy_prev"] = np.nan
 
-        cycle_start_flags = (idx.hour == self.expiration_hour).astype(int)
+        cycle_start_mask = ((idx + pd.Timedelta(hours=1)).hour == self.expiration_hour)
+        cycle_start_flags = cycle_start_mask.astype(int)
         cycle_ids = cycle_start_flags.cumsum()
         stateless["cycle_id"] = cycle_ids
-        stateless["window_prev_close"] = stateless["prev_close"].groupby(cycle_ids).transform("first")
-        stateless["_cycle_start_ts"] = idx.to_series().where(cycle_start_flags.astype(bool)).ffill().values
+
+        cycle_anchor_close = df["c"].where(cycle_start_mask)
+        stateless["window_prev_close"] = cycle_anchor_close.ffill()
+        stateless.loc[stateless["window_prev_close"].isna(), "window_prev_close"] = stateless.loc[
+            stateless["window_prev_close"].isna(), "prev_close"
+        ]
+        stateless["_cycle_start_ts"] = (idx + pd.Timedelta(hours=1)).to_series().where(cycle_start_mask).ffill().values
 
         close_shift_1 = df["c"].shift(1)
         close_shift_2 = df["c"].shift(2)
@@ -328,12 +341,12 @@ class RollingFeatureBlock:
             if w <= 1:
                 continue
             min_p = max(1, w // 2)
-            sma = closes.rolling(window=w, min_periods=min_p).mean()
-            ema = closes.ewm(span=w, adjust=False, min_periods=min_p).mean()
+            # sma = closes.rolling(window=w, min_periods=min_p).mean()  ## dont want prices in the features
+            # ema = closes.ewm(span=w, adjust=False, min_periods=min_p).mean()
             close_w_ago = df["c"].shift(w + 1)
             momentum = ((closes / close_w_ago.replace(0, np.nan)) - 1).fillna(0)
-            trend_df[f"sma_{w}h"] = sma
-            trend_df[f"ema_{w}h"] = ema
+            # trend_df[f"sma_{w}h"] = sma
+            # trend_df[f"ema_{w}h"] = ema
             trend_df[f"momentum_{w}h"] = momentum
             trend_df[f"momentum_signed_sqrt_{w}h"] = np.sign(momentum) * np.sqrt(np.abs(momentum))
 
@@ -396,17 +409,67 @@ class RollingFeatureBlock:
                 return df[col]
             return None
 
-        vol_24 = _lookup("vol_gkyz_24h")
-        vol_168 = _lookup("vol_gkyz_168h")
-        vol_720 = _lookup("vol_gkyz_720h")
-        vol_2160 = _lookup("vol_gkyz_2160h")
+        ## lets use raw vol as thats what blackscholes does and they actually got a noble prize somehow
+        vol_24 = _lookup("vol_raw_24h")
+        vol_144 = _lookup("vol_raw_144h")
+        vol_288 = _lookup("vol_raw_288h")
 
-        if vol_24 is not None and vol_168 is not None:
-            vol_df["vol_ratio_24h_168h"] = vol_24 / vol_168.replace(0, np.nan)
-        if vol_24 is not None and vol_720 is not None:
-            vol_df["vol_ratio_24h_720h"] = vol_24 / vol_720.replace(0, np.nan)
-        if vol_24 is not None and vol_2160 is not None:
-            vol_df["vol_ratio_24h_2160h"] = vol_24 / vol_2160.replace(0, np.nan)
+        # prev_close_ref = df.get("prev_close")
+        # if prev_close_ref is not None:
+        #     prev_close_ref = prev_close_ref.replace(0, np.nan)
+
+        vol_df["vol_ratio_24h_144h"] = vol_24 / vol_144.replace(0, np.nan)
+        vol_df["vol_ratio_24h_288h"] = vol_24 / vol_288.replace(0, np.nan)
+
+
+        ## essentially using pas 288 as more stable hour to predict blackscholes.
+        sigma_unit = vol_288 / np.sqrt(float(self.vol_trading_periods))
+        sigma_24h = sigma_unit * np.sqrt(24.0)
+
+        exp_ret_p90_24h = sigma_24h * Z_SCORE_90
+        exp_ret_p75_24h = sigma_24h * Z_SCORE_75
+        exp_ret_p25_24h = sigma_24h * Z_SCORE_25
+        exp_ret_p10_24h = sigma_24h * Z_SCORE_10
+
+        ## expected 24 hour moves based on blackschoels and 
+        vol_df["exp_ret_p90_24h"] = exp_ret_p90_24h
+        vol_df["exp_ret_p75_24h"] = exp_ret_p75_24h
+        vol_df["exp_ret_p25_24h"] = exp_ret_p25_24h
+        vol_df["exp_ret_p10_24h"] = exp_ret_p10_24h
+
+        vol_df["exp_band_width_24h"] = exp_ret_p90_24h - exp_ret_p10_24h
+        vol_df["exp_logmove_p90_24h"] = np.log1p(exp_ret_p90_24h.clip(lower=-0.999999))
+        vol_df["exp_logmove_p10_24h"] = np.log1p(exp_ret_p10_24h.clip(lower=-0.999999))
+
+            # if prev_close_ref is not None:
+            #     vol_df["exp_move_px_p90_24h"] = prev_close_ref * exp_ret_p90_24h
+            #     vol_df["exp_move_px_p10_24h"] = prev_close_ref * exp_ret_p10_24h
+
+        tte_series = df.get("time_to_exp1_hr")
+        if vol_24 is not None and tte_series is not None:
+            tte_clipped = tte_series.clip(lower=1e-6)
+            with np.errstate(invalid="ignore"):
+                sigma_tte = sigma_unit * np.sqrt(tte_clipped)
+                exp_ret_p90_tte = sigma_tte * Z_SCORE_90
+                exp_ret_p10_tte = sigma_tte * Z_SCORE_10
+
+            vol_df["exp_ret_p90_tte"] = exp_ret_p90_tte
+            vol_df["exp_ret_p10_tte"] = exp_ret_p10_tte
+            vol_df["exp_band_width_tte"] = exp_ret_p90_tte - exp_ret_p10_tte
+            vol_df["exp_logmove_p90_tte"] = np.log1p(exp_ret_p90_tte.clip(lower=-0.999999))
+            vol_df["exp_logmove_p10_tte"] = np.log1p(exp_ret_p10_tte.clip(lower=-0.999999))
+
+            ## we dont want prices here!
+            # if prev_close_ref is not None:
+            #     vol_df["exp_move_px_p90_tte"] = prev_close_ref * exp_ret_p90_tte
+            #     vol_df["exp_move_px_p10_tte"] = prev_close_ref * exp_ret_p10_tte
+
+        if "returns_24h" in df.columns and "exp_band_width_24h" in vol_df.columns:
+            band_24 = vol_df["exp_band_width_24h"].replace(0, np.nan)
+            vol_df["realized_to_expected_24h"] = df["returns_24h"].abs() / band_24
+        if tte_series is not None and "returns_1h" in df.columns and "exp_band_width_tte" in vol_df.columns:
+            band_tte = vol_df["exp_band_width_tte"].replace(0, np.nan)
+            vol_df["realized_to_expected_tte"] = df["returns_1h"].abs() / band_tte
 
         return vol_df
 
@@ -785,6 +848,10 @@ class ComplexFeatureBlock:
             df[f"emp_pct_{int(p * 100)}_logret_l_pc"] = np.nan
 
         df["emp_median_logret_range"] = np.nan
+        if "realized_to_expected_24h" in df.columns:
+            df["emp_median_realized_to_expected_24h"] = np.nan
+        if "realized_to_expected_tte" in df.columns:
+            df["emp_median_realized_to_expected_tte"] = np.nan
 
         grouped = df.groupby(["hour", "day_type_num"])
         for (hour, day_type), group in grouped:
@@ -806,6 +873,20 @@ class ComplexFeatureBlock:
             logret_range = group["logret_h_pc"] - group["logret_l_pc"]
             median_range = logret_range.rolling(window=self.empirical_window, min_periods=self.empirical_min_count).median().shift(1)
             df.loc[idx, "emp_median_logret_range"] = median_range.values
+
+            if "realized_to_expected_24h" in group.columns:
+                rte24 = group["realized_to_expected_24h"].rolling(
+                    window=self.empirical_window,
+                    min_periods=self.empirical_min_count,
+                ).median().shift(1)
+                df.loc[idx, "emp_median_realized_to_expected_24h"] = rte24.values
+
+            if "realized_to_expected_tte" in group.columns:
+                rtette = group["realized_to_expected_tte"].rolling(
+                    window=self.empirical_window,
+                    min_periods=self.empirical_min_count,
+                ).median().shift(1)
+                df.loc[idx, "emp_median_realized_to_expected_tte"] = rtette.values
 
         return df
 
@@ -1041,67 +1122,74 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
     def _compute_all_features(self, df: pd.DataFrame, *, build_heavy: bool) -> pd.DataFrame:
         timings: List[Tuple[str, float]] = []
 
-        t_start = time.perf_counter()
-        stateless = self.stateless_block.compute(df)
-        timings.append(("stateless", time.perf_counter() - t_start))
+        suppress_warnings = not self.verbose
+        warnings_ctx = warnings.catch_warnings() if suppress_warnings else nullcontext()
+        with warnings_ctx:
+            if suppress_warnings:
+                warnings.simplefilter("ignore", category=pd.errors.PerformanceWarning)
+                warnings.simplefilter("ignore", category=pd.errors.SettingWithCopyWarning)
 
-        t_start = time.perf_counter()
-        working = pd.concat([df, stateless], axis=1)
-        if "volCcy" in working.columns:
-            working["volCcy"] = working["volCcy"].round()
-        timings.append(("merge_stateless", time.perf_counter() - t_start))
-
-        if self.include_temporal:
             t_start = time.perf_counter()
-            working = self._add_temporal_features(working)
-            timings.append(("temporal", time.perf_counter() - t_start))
+            stateless = self.stateless_block.compute(df)
+            timings.append(("stateless", time.perf_counter() - t_start))
 
-        t_start = time.perf_counter()
-        rolling = self.rolling_block.compute(working)
-        working = pd.concat([working, rolling], axis=1)
-        timings.append(("rolling", time.perf_counter() - t_start))
-
-        if self.include_prev_week_cycle:
             t_start = time.perf_counter()
-            if build_heavy or self._heavy_payload is None:
-                payload = self.complex_block.build_payload(working)
-                self.heavy_cache.save(payload)
-                self._heavy_payload = payload
-            else:
-                payload = self._heavy_payload
-            heavy_df = self._render_heavy_features(working, payload)
-            working = pd.concat([working, heavy_df], axis=1)
-            timings.append(("prev_week_cycle", time.perf_counter() - t_start))
+            working = pd.concat([df, stateless], axis=1)
+            if "volCcy" in working.columns:
+                working["volCcy"] = working["volCcy"].round()
+            timings.append(("merge_stateless", time.perf_counter() - t_start))
 
-        # Add current cycle features (fast computation, not cached)
-        t_start = time.perf_counter()
-        working = self._add_current_cycle_features(working)
-        timings.append(("current_cycle", time.perf_counter() - t_start))
+            if self.include_temporal:
+                t_start = time.perf_counter()
+                working = self._add_temporal_features(working)
+                timings.append(("temporal", time.perf_counter() - t_start))
 
-        if self.include_non_linear:
             t_start = time.perf_counter()
-            working = self._add_non_linear_features(working)
-            timings.append(("non_linear", time.perf_counter() - t_start))
-        if self.include_custom_interactions:
+            rolling = self.rolling_block.compute(working)
+            working = pd.concat([working, rolling], axis=1)
+            timings.append(("rolling", time.perf_counter() - t_start))
+
+            if self.include_prev_week_cycle:
+                t_start = time.perf_counter()
+                if build_heavy or self._heavy_payload is None:
+                    payload = self.complex_block.build_payload(working)
+                    self.heavy_cache.save(payload)
+                    self._heavy_payload = payload
+                else:
+                    payload = self._heavy_payload
+                heavy_df = self._render_heavy_features(working, payload)
+                working = pd.concat([working, heavy_df], axis=1)
+                timings.append(("prev_week_cycle", time.perf_counter() - t_start))
+
+            # Add current cycle features (fast computation, not cached)
             t_start = time.perf_counter()
-            working = self._add_custom_interactions(working)
-            timings.append(("custom_interactions", time.perf_counter() - t_start))
+            working = self._add_current_cycle_features(working)
+            timings.append(("current_cycle", time.perf_counter() - t_start))
 
-        t_start = time.perf_counter()
-        working = working.replace([np.inf, -np.inf], np.nan)
-        working = self._apply_feature_toggles(working)
-        working = working.copy()
-        timings.append(("cleanup", time.perf_counter() - t_start))
+            if self.include_non_linear:
+                t_start = time.perf_counter()
+                working = self._add_non_linear_features(working)
+                timings.append(("non_linear", time.perf_counter() - t_start))
+            if self.include_custom_interactions:
+                t_start = time.perf_counter()
+                working = self._add_custom_interactions(working)
+                timings.append(("custom_interactions", time.perf_counter() - t_start))
 
-        if self.verbose:
-            total = sum(duration for _, duration in timings)
-            summary = ", ".join(
-                f"{name}:{duration * 1000:.1f}ms" for name, duration in timings if duration > 0.0
-            )
-            self._log(
-                f"feature build complete; rows={len(df)}, cols={working.shape[1]}, total={total:.2f}s [{summary}]"
-            )
-        return working
+            t_start = time.perf_counter()
+            working = working.replace([np.inf, -np.inf], np.nan)
+            working = self._apply_feature_toggles(working)
+            working = working.copy()
+            timings.append(("cleanup", time.perf_counter() - t_start))
+
+            if self.verbose:
+                total = sum(duration for _, duration in timings)
+                summary = ", ".join(
+                    f"{name}:{duration * 1000:.1f}ms" for name, duration in timings if duration > 0.0
+                )
+                self._log(
+                    f"feature build complete; rows={len(df)}, cols={working.shape[1]}, total={total:.2f}s [{summary}]"
+                )
+            return working
 
     def _log(self, message: str) -> None:
         if self.verbose:
@@ -1147,11 +1235,13 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
     def _apply_feature_toggles(self, df: pd.DataFrame) -> pd.DataFrame:
         result = df
+
         if not self.include_price:
             drop_cols = [col for col in ["o", "h", "l", "c", "volCcy"] if col in result.columns]
             result = result.drop(columns=drop_cols)
         if not self.include_trend:
-            trend_prefixes = ("sma_", "ema_", "momentum_", "macd", "adx")
+            #trend_prefixes = ("sma_", "ema_", "momentum_", "macd", "adx")  # dont want sma and ema in features as they are prices 
+            trend_prefixes = ("momentum_", "macd", "adx")
             trend_cols = [col for col in result.columns if col.startswith(trend_prefixes)]
             result = result.drop(columns=trend_cols, errors="ignore")
         if not self.include_volatility:
@@ -1221,10 +1311,18 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
             "returns_skew_24h",
             "extreme_prob",
             "vol_clustering",
+            "exp_ret_p90_24h",
+            "exp_ret_p10_24h",
+            "exp_band_width_24h",
+            "exp_ret_p90_tte",
+            "exp_ret_p10_tte",
+            "exp_band_width_tte",
         ]
         for feat in key_features:
             if feat in df.columns:
                 df[f"{feat}_x_tte"] = df[feat] * tte
+                df[f"{feat}_x_tte_sq"] = df[feat] * (tte ** 2)
+                df[f"{feat}_x_tte_cu"] = df[feat] * (tte ** 3)
         return df
 
     def _add_vol_volume_interactions(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -1234,8 +1332,8 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         safe_vlm = df["vlm_ma_24h"].clip(lower=1e-6)
         safe_vol = df["vol_gkyz_24h"].clip(lower=1e-6)
         df["vol_weighted_vol"] = safe_vol * np.log1p(safe_vlm)
-        df["vol_vol_ratio_change"] = (safe_vol / safe_vlm).pct_change().fillna(0)
-        df["asym_vol_impact"] = np.sign(df["returns_1h"]) * (safe_vol ** 2) * np.sqrt(safe_vlm)
+        df["vol_vlm_ratio_change"] = (safe_vol / safe_vlm).pct_change().fillna(0)
+        df["asym_vol_vlm_impact"] = np.sign(df["returns_1h"]) * (safe_vol ** 2) * np.sqrt(safe_vlm)
         return df
 
     def _add_current_cycle_features(self, df: pd.DataFrame) -> pd.DataFrame:

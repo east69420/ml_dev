@@ -40,11 +40,12 @@ class ExpirationTargetEngineer(BaseEstimator, TransformerMixin):
         prices_c = X['c']
         prices_h = X['h']
         prices_l = X['l']
-        
-        # Pre-calculate expiration timestamps
-        exp_map = {ts: self._get_expiration_timestamps(ts) for ts in timestamps}
+
+        # Pre-calculate expiration timestamps aligned to the bar close (current_ts + 1h)
+        one_hour = pd.Timedelta(hours=1)
+        exp_map = {ts: self._get_expiration_timestamps(ts + one_hour) for ts in timestamps}
         exp1_times = pd.Series({ts: exp[0] for ts, exp in exp_map.items()})
-    
+
         targets_df = pd.DataFrame(index=timestamps, dtype=float)
         
         for current_ts, row in X.iterrows():
@@ -65,7 +66,11 @@ class ExpirationTargetEngineer(BaseEstimator, TransformerMixin):
             results = {}
 
             if exp1_ts:
-                mask1 = (timestamps >= current_ts) & (timestamps < exp1_ts)
+                current_bar_end = current_ts + one_hour
+                if current_bar_end >= exp1_ts:
+                    continue
+
+                mask1 = (timestamps >= current_bar_end) & (timestamps < exp1_ts)
                 prices1_h = prices_h[mask1]
                 prices1_l = prices_l[mask1]
                 
@@ -80,9 +85,9 @@ class ExpirationTargetEngineer(BaseEstimator, TransformerMixin):
                     # Peak/trough timing
                     max_idx = prices1_h.idxmax()
                     min_idx = prices1_l.idxmin()
-                    window_length = (exp1_ts - current_ts).total_seconds() / 3600.0
-                    peak_offset = (max_idx - current_ts).total_seconds() / 3600.0
-                    trough_offset = (min_idx - current_ts).total_seconds() / 3600.0
+                    window_length = (exp1_ts - current_bar_end).total_seconds() / 3600.0
+                    peak_offset = (max_idx - current_bar_end).total_seconds() / 3600.0
+                    trough_offset = (min_idx - current_bar_end).total_seconds() / 3600.0
                     results['exp1_peak_frac'] = peak_offset / window_length if window_length > 0 else np.nan
                     results['exp1_trough_frac'] = trough_offset / window_length if window_length > 0 else np.nan
                     results['exp1_peak_hours_to_expiry'] = (exp1_ts - max_idx).total_seconds() / 3600.0
