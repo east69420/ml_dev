@@ -1,0 +1,47 @@
+# Bytecode and build artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter artifacts
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# IDE / Editor files
+.vscode/
+*.code-workspace
+
+# Local data sources
+.hist_db_1h.csv
+
+# Generated artifacts and caches
+bs_focus/
+cache/
+catboost_info/
+improved_versions2/
+improved_versions3/
+lightning_logs/
+quick_saves/
+research_with_bs/
+research_with_bs_refined/
+automation_robust_features.py
+
+# Model artifacts
+*.pkl
+*.joblib
+*.cbm
+model_training.py
+
+# Logs and reports
+*.log
+
+# Temporary files
+*.tmp
+*.bak
