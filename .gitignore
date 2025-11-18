@@ -13,6 +13,8 @@ env/
 # Jupyter artifacts
 .ipynb_checkpoints/
 *.ipynb_checkpoints
+*.ipynb
+!notebooks/*.ipynb
 
 # IDE / Editor files
 .vscode/
@@ -32,6 +34,9 @@ quick_saves/
 research_with_bs/
 research_with_bs_refined/
 automation_robust_features.py
+cleanup.sh
+feature_usage_analysis.json
+handpicked_logret_filter.csv
 
 # Model artifacts
 *.pkl
